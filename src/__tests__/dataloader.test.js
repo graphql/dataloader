@@ -10,6 +10,15 @@
 import type { Options } from '..';
 const DataLoader = require('..');
 
+// The TypeScript API accepts PromiseLike chains that need not implement catch.
+function thenOnly<Value>(promise: Promise<Value>): any {
+  return {
+    then(onFulfilled: any, onRejected: any) {
+      return thenOnly(promise.then(onFulfilled, onRejected));
+    },
+  };
+}
+
 function idLoader<K, C = K>(
   options?: Options<K, K, C>,
 ): [DataLoader<K, K, C>, Array<$ReadOnlyArray<K>>] {
@@ -43,6 +52,90 @@ describe('Primary API', () => {
     await loader.load(1);
 
     expect(that).toBe(loader);
+  });
+
+  it('batches and caches values from then-only promises', async () => {
+    let dispatch;
+    const loadCalls = [];
+    const loader = new DataLoader<number, number>(
+      keys => {
+        loadCalls.push(keys);
+        return thenOnly(Promise.resolve(keys));
+      },
+      {
+        batchScheduleFn: callback => {
+          dispatch = callback;
+        },
+      },
+    );
+    const first = loader.load(2);
+    const second = loader.load(1);
+    const cached = loader.load(2);
+
+    expect(dispatch).not.toThrow();
+    expect(await Promise.all([first, second, cached])).toEqual([2, 1, 2]);
+    expect(loadCalls).toEqual([[2, 1]]);
+  });
+
+  it('rejects and retries failed loads from then-only promises', async () => {
+    let dispatch;
+    let rejectBatch: (error: Error) => void = jest.fn();
+    let batchCount = 0;
+    const cacheMap = new Map();
+    const batchPromise = new Promise((resolve, reject) => {
+      rejectBatch = reject;
+    });
+    const loader = new DataLoader<number, number>(
+      keys => {
+        batchCount++;
+        return thenOnly(
+          batchCount === 1 ? batchPromise : Promise.resolve(keys),
+        );
+      },
+      {
+        cacheMap,
+        batchScheduleFn: callback => {
+          dispatch = callback;
+        },
+      },
+    );
+    const load = loader.load(1);
+    const error = new Error('Batch failed');
+
+    expect(dispatch).not.toThrow();
+    rejectBatch(error);
+    await expect(load).rejects.toBe(error);
+    expect(cacheMap.has(1)).toBe(false);
+
+    const retry = loader.load(1);
+    expect(dispatch).not.toThrow();
+    expect(await retry).toBe(1);
+    expect(batchCount).toBe(2);
+  });
+
+  it('rejects invalid results from then-only promises', async () => {
+    for (const invalidResult of [null, []]) {
+      let dispatch;
+      let resolveBatch: (value: mixed) => void = jest.fn();
+      const batchPromise = new Promise(resolve => {
+        resolveBatch = resolve;
+      });
+      const loader = new DataLoader<number, number>(
+        () => thenOnly(batchPromise),
+        {
+          batchScheduleFn: callback => {
+            dispatch = callback;
+          },
+        },
+      );
+      const load = loader.load(1);
+
+      expect(dispatch).not.toThrow();
+      resolveBatch(invalidResult);
+      await expect(load).rejects.toThrow(
+        'did not return a Promise of an Array',
+      );
+    }
   });
 
   it('references the loader as "this" in the cache key function', async () => {

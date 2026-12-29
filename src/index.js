@@ -375,7 +375,7 @@ function dispatchBatch<K, V>(
         }
       }
     })
-    .catch(error => {
+    .then(undefined, error => {
       failedDispatch(loader, batch, error);
     });
 }
